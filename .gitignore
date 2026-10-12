@@ -2,3 +2,4 @@
 /dist/
 /usage.csv
 *.tmp
+.DS_Store
