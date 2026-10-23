@@ -1,3 +1,4 @@
+use crate::model::Provider;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
 use clap::{ArgGroup, Parser, Subcommand};
@@ -6,7 +7,7 @@ use clap::{ArgGroup, Parser, Subcommand};
 #[command(
     name = "aiUsage",
     version,
-    about = "Claude Code / Codexの保存ログを期間別・モデル別CSVへ出力"
+    about = "Claude Code / Codexの利用量を期間別・モデル別CSVへ出力"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -17,7 +18,7 @@ pub struct Cli {
 pub enum Command {
     /// Claude Codeの保存ログを集計
     Claude(Args),
-    /// Codexの保存ログを集計
+    /// Codexの公式総量にログのモデル別内訳を比例補正
     Chatgpt(Args),
     /// 最新の公開リリースへ実行ファイルを自動更新
     Update,
@@ -40,7 +41,7 @@ pub struct Args {
     /// 年別・モデル別に集計
     #[arg(long)]
     pub year: bool,
-    /// 開始期間 (YYYY / YYYY-MM / YYYY-MM-DD)。省略時は保存ログの最初から
+    /// 開始期間 (YYYY / YYYY-MM / YYYY-MM-DD)。省略時は取得できる最初から
     #[arg(long)]
     pub from: Option<String>,
     /// 終了期間 (YYYY / YYYY-MM / YYYY-MM-DD)、指定期間の末尾を含む。省略時は現在まで
@@ -70,6 +71,7 @@ pub struct Period {
     pub start: Option<DateTime<Utc>>,
     pub end: DateTime<Utc>,
     pub grouping: Grouping,
+    pub offset: FixedOffset,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,8 +84,8 @@ pub struct Bucket {
 fn jst() -> FixedOffset {
     FixedOffset::east_opt(9 * 3600).unwrap()
 }
-fn midnight(date: NaiveDate) -> DateTime<Utc> {
-    jst()
+fn midnight(date: NaiveDate, offset: FixedOffset) -> DateTime<Utc> {
+    offset
         .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
         .unwrap()
         .with_timezone(&Utc)
@@ -124,7 +126,11 @@ fn bounds(value: &str) -> Result<(NaiveDate, NaiveDate)> {
 }
 
 impl Period {
-    pub fn from_args(args: &Args, now: DateTime<Utc>) -> Result<Self> {
+    pub fn from_args(args: &Args, now: DateTime<Utc>, provider: Provider) -> Result<Self> {
+        let offset = match provider {
+            Provider::Claude => jst(),
+            Provider::Chatgpt => FixedOffset::east_opt(0).unwrap(),
+        };
         let (start, end) = if let Some(range) = &args.range {
             let (start, end) = bounds(range)?;
             (Some(start), Some(end))
@@ -142,8 +148,12 @@ impl Period {
             .checked_add_signed(Duration::nanoseconds(1))
             .context("現在日時が範囲外です")?;
         Ok(Self {
-            start: start.map(midnight),
-            end: end.map(midnight).unwrap_or(now_end).min(now_end),
+            start: start.map(|date| midnight(date, offset)),
+            end: end
+                .map(|date| midnight(date, offset))
+                .unwrap_or(now_end)
+                .min(now_end),
+            offset,
             grouping: if args.day {
                 Grouping::Day
             } else if args.month {
@@ -167,7 +177,7 @@ impl Period {
                 label: "total".into(),
             });
         }
-        let date = timestamp.with_timezone(&jst()).date_naive();
+        let date = timestamp.with_timezone(&self.offset).date_naive();
         let (start, end, label) = match self.grouping {
             Grouping::Day => (
                 date,
@@ -186,17 +196,16 @@ impl Period {
             Grouping::Total => unreachable!(),
         };
         Ok(Bucket {
-            start: midnight(start).max(selected_start),
-            end: midnight(end).min(self.end),
+            start: midnight(start, self.offset).max(selected_start),
+            end: midnight(end, self.offset).min(self.end),
             label,
         })
     }
-}
-
-pub fn csv_datetime(timestamp: DateTime<Utc>) -> String {
-    timestamp
-        .with_timezone(&jst())
-        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
+    pub fn csv_datetime(&self, timestamp: DateTime<Utc>) -> String {
+        timestamp
+            .with_timezone(&self.offset)
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
+    }
 }
 
 #[cfg(test)]
@@ -212,7 +221,12 @@ mod tests {
         let Command::Claude(args) = cli.command else {
             panic!("unexpected command")
         };
-        Period::from_args(&args, "2026-10-03T10:00:00Z".parse().unwrap()).unwrap()
+        Period::from_args(
+            &args,
+            "2026-10-03T10:00:00Z".parse().unwrap(),
+            Provider::Claude,
+        )
+        .unwrap()
     }
     #[test]
     fn precision_and_inclusive_end() {
@@ -237,13 +251,13 @@ mod tests {
                 "2026-01-01T00:00:00Z".parse().unwrap(),
             )
             .unwrap();
-        assert_eq!(csv_datetime(first.start), "2026-09-15T00:00:00+09:00");
-        assert_eq!(csv_datetime(first.end), "2026-10-01T00:00:00+09:00");
+        assert_eq!(p.csv_datetime(first.start), "2026-09-15T00:00:00+09:00");
+        assert_eq!(p.csv_datetime(first.end), "2026-10-01T00:00:00+09:00");
         let last = p
             .bucket("2026-10-02T00:00:00Z".parse().unwrap(), first.start)
             .unwrap();
         assert_eq!(
-            csv_datetime(last.end),
+            p.csv_datetime(last.end),
             "2026-10-03T19:00:00.000000001+09:00"
         );
         let p = period(&["--year"]);
@@ -270,9 +284,28 @@ mod tests {
             let Command::Claude(args) = cli.command else {
                 panic!("unexpected command")
             };
-            assert!(Period::from_args(&args, Utc::now()).is_err());
+            assert!(Period::from_args(&args, Utc::now(), Provider::Claude).is_err());
         }
         assert_eq!(period(&[]).grouping, Grouping::Total);
         assert!(period(&[]).start.is_none());
+    }
+    #[test]
+    fn chatgpt_ranges_and_buckets_use_official_utc_dates() {
+        let cli = Cli::try_parse_from(["aiUsage", "chatgpt", "2026-09", "--day"]).unwrap();
+        let Command::Chatgpt(args) = cli.command else {
+            panic!()
+        };
+        let p = Period::from_args(
+            &args,
+            "2026-10-03T10:00:00Z".parse().unwrap(),
+            Provider::Chatgpt,
+        )
+        .unwrap();
+        assert!(!p.includes("2026-08-31T23:59:59Z".parse().unwrap()));
+        let stamp = "2026-09-01T23:59:59Z".parse().unwrap();
+        let b = p.bucket(stamp, stamp).unwrap();
+        assert_eq!(b.label, "2026-09-01");
+        assert_eq!(p.csv_datetime(b.start), "2026-09-01T00:00:00+00:00");
+        assert_eq!(p.csv_datetime(b.end), "2026-09-02T00:00:00+00:00");
     }
 }

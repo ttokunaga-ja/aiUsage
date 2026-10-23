@@ -51,14 +51,14 @@ fn invoke(config: &TempDir, output: &TempDir, flags: &[&str], reply: &str) -> st
 }
 fn input(path: &std::path::Path) -> u64 {
     let mut reader = csv::Reader::from_path(path.join("usage.csv")).unwrap();
-    assert_eq!(reader.headers().unwrap().len(), 11);
+    assert_eq!(reader.headers().unwrap().len(), 13);
     let records: Vec<_> = reader.records().map(Result::unwrap).collect();
     assert_eq!(records.len(), 1);
     records[0][6].parse().unwrap()
 }
 
 #[test]
-fn ungrouped_ranges_produce_eleven_columns_and_one_row_per_model() {
+fn ungrouped_ranges_produce_thirteen_columns_and_one_row_per_model() {
     let _process_guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let config = fixture();
     for (flags, expected) in [
@@ -117,7 +117,9 @@ fn monthly_and_daily_grouping_split_multiple_periods_in_one_run() {
                 "キャッシュ読込",
                 "キャッシュ書込",
                 "出力",
-                "API参考換算USD"
+                "API参考換算USD",
+                "総トークン",
+                "算定方法"
             ]
         );
         let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
@@ -363,8 +365,8 @@ fn chatgpt_alias_reads_codex_cache_and_anchors_before_period() {
     let rows = [
         json!({"type":"session_meta","payload":{"id":"id","model_provider":"openai"}}),
         json!({"type":"turn_context","payload":{"model":"gpt-6.1-sol"}}),
-        json!({"type":"event_msg","timestamp":"2026-08-31T14:59:59Z","payload":{"type":"token_count","info":{"total_token_usage":first,"last_token_usage":first}}}),
-        json!({"type":"event_msg","timestamp":"2026-08-31T15:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":u(200,160,20),"last_token_usage":u(100,80,10)}}}),
+        json!({"type":"event_msg","timestamp":"2026-08-31T23:59:59Z","payload":{"type":"token_count","info":{"total_token_usage":first,"last_token_usage":first}}}),
+        json!({"type":"event_msg","timestamp":"2026-09-01T00:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":u(200,160,20),"last_token_usage":u(100,80,10)}}}),
     ];
     fs::write(
         config
@@ -377,6 +379,7 @@ fn chatgpt_alias_reads_codex_cache_and_anchors_before_period() {
     let result = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
         .args(["chatgpt", "--month", "2026-09"])
         .env("CODEX_HOME", config.path())
+        .env("PATH", mock_codex(&config))
         .current_dir(output.path())
         .output()
         .unwrap();
@@ -393,14 +396,16 @@ fn chatgpt_alias_reads_codex_cache_and_anchors_before_period() {
             "chatgpt",
             "month",
             "2026-09",
-            "2026-09-01T00:00:00+09:00",
-            "2026-10-01T00:00:00+09:00",
+            "2026-09-01T00:00:00+00:00",
+            "2026-10-01T00:00:00+00:00",
             "gpt-6.1-sol",
             "20",
             "80",
             "0",
             "10",
-            "0.000148"
+            "0.000148",
+            "110",
+            "ログ実測"
         ]
     );
 }
@@ -434,6 +439,7 @@ fn invoke_codex(config: &TempDir, output: &TempDir, reply: &str) -> std::process
     let mut child = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
         .args(["chatgpt", "2026-09", "--month"])
         .env("CODEX_HOME", config.path())
+        .env("PATH", mock_codex(config))
         .current_dir(output.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -520,6 +526,7 @@ fn daybreak_csv_is_priced_without_unknown_model_warning() {
     let result = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
         .args(["chatgpt", "2026-10", "--month"])
         .env("CODEX_HOME", config.path())
+        .env("PATH", mock_codex(&config))
         .current_dir(output.path())
         .output()
         .unwrap();
@@ -791,4 +798,292 @@ fn uninstall_ignores_inherited_incompatible_powershell_modules() {
     wait_for_uninstall_receipt(&result);
     assert!(!executable.exists());
     assert!(utility.join("Microsoft.PowerShell.Utility.psd1").exists());
+}
+
+// Compile a native mock once so the same subprocess protocol runs on Windows.
+fn mock_codex(config: &TempDir) -> std::ffi::OsString {
+    static MOCK: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    let dir = MOCK.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let result = Command::new("rustc")
+            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/codex.rs"))
+            .arg("-o")
+            .arg(
+                dir.path()
+                    .join(format!("codex{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        dir
+    });
+    let response = config.path().join("official-response.json");
+    if !response.exists() {
+        fs::write(&response, r#"{"id":1,"result":{"dailyUsageBuckets":[]}}"#).unwrap();
+    }
+    let mut paths = vec![dir.path().to_path_buf()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(paths).unwrap()
+}
+fn official_response(config: &TempDir, value: serde_json::Value) {
+    fs::write(
+        config.path().join("official-response.json"),
+        value.to_string(),
+    )
+    .unwrap();
+}
+fn write_codex_event(config: &TempDir, id: u64, stamp: &str, model: &str, counts: [u64; 4]) {
+    fs::create_dir_all(config.path().join("sessions")).unwrap();
+    let [input, read, write, output] = counts;
+    let usage = json!({"input_tokens":input+read+write,"cached_input_tokens":read,"cache_write_input_tokens":write,"output_tokens":output,"reasoning_output_tokens":0,"total_tokens":input+read+write+output});
+    let id = format!("00000000-0000-0000-0000-{id:012}");
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}}),
+        json!({"type":"turn_context","payload":{"model":model}}),
+        json!({"type":"event_msg","timestamp":stamp,"payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}}),
+    ];
+    fs::write(
+        config.path().join(format!("sessions/rollout-{id}.jsonl")),
+        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+}
+#[test]
+fn official_daily_totals_scale_models_unknown_days_and_missing_api_days() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let config = tempfile::tempdir().unwrap();
+    write_codex_event(
+        &config,
+        1,
+        "2026-09-01T00:00:00Z",
+        "gpt-6.1-sol",
+        [10, 80, 0, 10],
+    );
+    write_codex_event(
+        &config,
+        2,
+        "2026-09-01T23:59:59Z",
+        "gpt-6-luna",
+        [20, 70, 0, 10],
+    );
+    write_codex_event(
+        &config,
+        3,
+        "2026-09-03T00:00:00Z",
+        "gpt-6.1-sol",
+        [10, 30, 0, 10],
+    );
+    write_codex_event(
+        &config,
+        4,
+        "2026-08-31T23:59:59Z",
+        "gpt-6.1-sol",
+        [10, 30, 0, 10],
+    );
+    official_response(
+        &config,
+        json!({"id":1,"result":{"dailyUsageBuckets":[{"startDate":"2026-09-01","tokens":330},{"startDate":"2026-09-02","tokens":100}]}}),
+    );
+    let output = tempfile::tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
+        .args(["chatgpt", "2026-09", "--day"])
+        .env("CODEX_HOME", config.path())
+        .env("PATH", mock_codex(&config))
+        .current_dir(output.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut reader = csv::Reader::from_path(output.path().join("usage.csv")).unwrap();
+    assert_eq!(reader.headers().unwrap().len(), 13);
+    let rows = reader.records().map(Result::unwrap).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r[11].parse::<u64>().unwrap())
+            .sum::<u64>(),
+        480
+    );
+    let scaled = rows
+        .iter()
+        .filter(|r| r[2] == *"2026-09-01")
+        .collect::<Vec<_>>();
+    assert_eq!(scaled.len(), 2);
+    for row in scaled {
+        assert_eq!(&row[12], "公式総量による比例推計");
+        assert_eq!(&row[3], "2026-09-01T00:00:00+00:00");
+        assert_eq!(
+            (6..10).map(|i| row[i].parse::<u64>().unwrap()).sum::<u64>(),
+            row[11].parse::<u64>().unwrap()
+        );
+    }
+    let unknown = rows.iter().find(|r| r[5] == *"内訳不明").unwrap();
+    assert!((6..11).all(|i| unknown[i].is_empty()));
+    assert_eq!(&unknown[11], "100");
+    assert_eq!(&unknown[12], "内訳不明");
+    let raw = rows.iter().find(|r| r[2] == *"2026-09-03").unwrap();
+    assert_eq!(&raw[12], "ログ実測");
+    assert_eq!(&raw[11], "50");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("ログ実測"));
+}
+#[test]
+fn official_only_works_without_log_directories_and_api_failure_preserves_csv() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let config = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    official_response(
+        &config,
+        json!({"id":1,"result":{"dailyUsageBuckets":[{"startDate":"2026-09-01","tokens":123}]}}),
+    );
+    let result = invoke_codex(&config, &output, "");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let before = fs::read(output.path().join("usage.csv")).unwrap();
+    for value in [
+        json!({"id":1,"error":{"code":-1,"message":"unavailable"}}),
+        json!({"id":1,"result":{"dailyUsageBuckets":null}}),
+    ] {
+        official_response(&config, value);
+        let result = invoke_codex(&config, &output, "y\n");
+        assert!(!result.status.success());
+        assert_eq!(fs::read(output.path().join("usage.csv")).unwrap(), before);
+    }
+}
+
+#[test]
+fn official_calibration_is_conserved_across_grouping_units() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let config = tempfile::tempdir().unwrap();
+    write_codex_event(
+        &config,
+        1,
+        "2026-09-01T00:00:00Z",
+        "gpt-6.1-sol",
+        [1, 3, 0, 1],
+    );
+    write_codex_event(
+        &config,
+        2,
+        "2026-09-02T00:00:00Z",
+        "gpt-6.1-sol",
+        [2, 6, 0, 2],
+    );
+    write_codex_event(
+        &config,
+        3,
+        "2026-09-03T00:00:00Z",
+        "gpt-6.1-sol",
+        [1, 3, 0, 1],
+    );
+    official_response(
+        &config,
+        json!({"id":1,"result":{"dailyUsageBuckets":[{"startDate":"2026-09-01","tokens":13},{"startDate":"2026-09-02","tokens":3},{"startDate":"2026-09-04","tokens":7}]}}),
+    );
+    let mut baseline = None;
+    for flag in [Some("--day"), Some("--month"), Some("--year"), None] {
+        let output = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aiUsage"));
+        command.args(["chatgpt", "2026-09"]);
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let result = command
+            .env("CODEX_HOME", config.path())
+            .env("PATH", mock_codex(&config))
+            .current_dir(output.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let mut reader = csv::Reader::from_path(output.path().join("usage.csv")).unwrap();
+        let mut sums = std::collections::BTreeMap::<(String, String), [u128; 6]>::new();
+        for row in reader.records().map(Result::unwrap) {
+            let sum = sums
+                .entry((row[5].to_string(), row[12].to_string()))
+                .or_default();
+            for (i, column) in [6, 7, 8, 9, 11].into_iter().enumerate() {
+                if !row[column].is_empty() {
+                    sum[i] += row[column].parse::<u128>().unwrap();
+                }
+            }
+            if !row[10].is_empty() {
+                let (d, f) = row[10].split_once('.').unwrap();
+                sum[5] += d.parse::<u128>().unwrap() * 1_000_000_000_000_000
+                    + format!("{f:0<15}").parse::<u128>().unwrap();
+            }
+        }
+        assert_eq!(sums.values().map(|s| s[4]).sum::<u128>(), 28);
+        if let Some(baseline) = &baseline {
+            assert_eq!(&sums, baseline);
+        } else {
+            baseline = Some(sums);
+        }
+    }
+}
+
+#[test]
+fn current_day_later_appends_do_not_dilute_official_total() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let config = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now();
+    let date = now.date_naive();
+    let next_midnight = date
+        .succ_opt()
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    // Always after the CLI snapshot and on the same UTC date, even near midnight.
+    let future = next_midnight - chrono::Duration::nanoseconds(1);
+    write_codex_event(
+        &config,
+        1,
+        &(now - chrono::Duration::seconds(1)).to_rfc3339(),
+        "gpt-6.1-sol",
+        [10, 80, 0, 10],
+    );
+    write_codex_event(
+        &config,
+        2,
+        &future.to_rfc3339(),
+        "gpt-6-luna",
+        [100, 800, 0, 100],
+    );
+    official_response(
+        &config,
+        json!({"id":1,"result":{"dailyUsageBuckets":[{"startDate":date.to_string(),"tokens":1000}]}}),
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
+        .args(["chatgpt", &date.to_string(), "--day"])
+        .env("CODEX_HOME", config.path())
+        .env("PATH", mock_codex(&config))
+        .current_dir(output.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut reader = csv::Reader::from_path(output.path().join("usage.csv")).unwrap();
+    let rows = reader.records().map(Result::unwrap).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&rows[0][5], "gpt-6.1-sol");
+    assert_eq!(&rows[0][11], "1000");
 }

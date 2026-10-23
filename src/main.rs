@@ -1,4 +1,6 @@
+mod calibration;
 mod model;
+mod official;
 mod parsers;
 mod period;
 mod pricing;
@@ -6,6 +8,7 @@ mod uninstall;
 mod update;
 
 use anyhow::{Context, Result, bail};
+use calibration::Method;
 use chrono::Utc;
 use clap::Parser;
 use model::{Provider, Tokens};
@@ -20,7 +23,7 @@ use std::{
 };
 
 const OUTPUT: &str = "usage.csv";
-const HEADER: [&str; 11] = [
+const HEADER: [&str; 13] = [
     "サービス",
     "集計単位",
     "期間",
@@ -32,11 +35,14 @@ const HEADER: [&str; 11] = [
     "キャッシュ書込",
     "出力",
     "API参考換算USD",
+    "総トークン",
+    "算定方法",
 ];
 
 #[derive(Default)]
 struct Row {
     tokens: Tokens,
+    total: u64,
     cost: u128,
     unpriced: bool,
 }
@@ -116,7 +122,7 @@ fn save(
     original: Option<Vec<u8>>,
     provider: Provider,
     period: &Period,
-    rows: &BTreeMap<(Bucket, String), Row>,
+    rows: &BTreeMap<(Bucket, String, Method), Row>,
 ) -> Result<()> {
     let mut temporary =
         tempfile::NamedTempFile::new_in(path.parent().context("出力先が無効です")?)?;
@@ -125,7 +131,7 @@ fn save(
             .terminator(csv::Terminator::CRLF)
             .from_writer(temporary.as_file_mut());
         writer.write_record(HEADER)?;
-        for ((bucket, model), row) in rows {
+        for ((bucket, model, method), row) in rows {
             writer.write_record([
                 match provider {
                     Provider::Claude => "claude",
@@ -134,18 +140,36 @@ fn save(
                 .into(),
                 period.grouping.name().into(),
                 bucket.label.clone(),
-                period::csv_datetime(bucket.start),
-                period::csv_datetime(bucket.end),
+                period.csv_datetime(bucket.start),
+                period.csv_datetime(bucket.end),
                 model.clone(),
-                row.tokens.input.to_string(),
-                row.tokens.read.to_string(),
-                row.tokens.write.to_string(),
-                row.tokens.output.to_string(),
+                if *method == Method::Unknown {
+                    String::new()
+                } else {
+                    row.tokens.input.to_string()
+                },
+                if *method == Method::Unknown {
+                    String::new()
+                } else {
+                    row.tokens.read.to_string()
+                },
+                if *method == Method::Unknown {
+                    String::new()
+                } else {
+                    row.tokens.write.to_string()
+                },
+                if *method == Method::Unknown {
+                    String::new()
+                } else {
+                    row.tokens.output.to_string()
+                },
                 if row.unpriced {
                     String::new()
                 } else {
                     pricing::usd(row.cost)
                 },
+                row.total.to_string(),
+                method.name().into(),
             ])?;
         }
         writer.flush()?;
@@ -177,11 +201,11 @@ fn run() -> Result<()> {
             );
         }
     };
-    let period = Period::from_args(&args, Utc::now())?;
+    let mut period = Period::from_args(&args, Utc::now(), provider)?;
     let paths = roots(provider)?;
     let output = env::current_dir()?.join(OUTPUT);
     let original = confirm(&output)?;
-    if !paths.iter().any(|p| p.exists()) {
+    if provider == Provider::Claude && !paths.iter().any(|p| p.exists()) {
         bail!(
             "保存ログが見つかりません: {}",
             paths
@@ -191,28 +215,85 @@ fn run() -> Result<()> {
                 .join(", ")
         );
     }
+    let official = if provider == Provider::Chatgpt {
+        eprintln!("公式APIの日別総量を取得しています…");
+        Some(official::read_daily_usage().context("公式総量を取得できません。対応するCodex CLIと、対象アカウントのログイン状態を確認してください")?)
+    } else {
+        None
+    };
+    if official.is_some() {
+        period = Period::from_args(&args, Utc::now(), provider)?;
+    }
     eprintln!("保存ログを読み取っています…");
-    let scan = parsers::scan(provider, &paths)?;
+    let mut scan = parsers::scan(provider, &paths)?;
     if scan.unstable > 0 {
         bail!(
             "読み取り中に{}件のログが変更されました。ログの更新が止まってから再実行してください",
             scan.unstable
         );
     }
-    if scan.files == 0 {
+    if provider == Provider::Claude && scan.files == 0 {
         bail!("JSONL形式の保存ログが見つかりません");
     }
+    // Ignore appends later than this snapshot before computing a daily denominator.
+    scan.events.retain(|event| event.timestamp < period.end);
     let pricing = Pricing::new();
-    let mut rows = BTreeMap::<(Bucket, String), Row>::new();
-    let earliest = scan.events.iter().map(|e| e.timestamp).min();
-    for event in scan.events.iter().filter(|e| period.includes(e.timestamp)) {
-        let bucket = period.bucket(
-            event.timestamp,
-            earliest.context("保存ログに利用日時がありません")?,
-        )?;
-        let row = rows.entry((bucket, event.model.clone())).or_default();
-        add_tokens(&mut row.tokens, &event.tokens)?;
-        match pricing.cost(provider, event) {
+    let mut rows = BTreeMap::<(Bucket, String, Method), Row>::new();
+    let usages = if let Some(official) = official {
+        let excluded = scan
+            .events
+            .iter()
+            .filter(|e| e.provider != "openai" && period.includes(e.timestamp))
+            .count();
+        if excluded > 0 {
+            eprintln!(
+                "警告: OpenAI以外のプロバイダーの利用記録{excluded}件は公式APIの対象外として除外します"
+            );
+        }
+        eprintln!("モデル別内訳・金額は、取得ログの構成比から推計します。");
+        calibration::calibrate(&scan.events, &official, &pricing)?
+    } else {
+        scan.events
+            .iter()
+            .map(|event| {
+                let total = [
+                    event.tokens.input,
+                    event.tokens.read,
+                    event.tokens.write,
+                    event.tokens.output,
+                ]
+                .into_iter()
+                .try_fold(0u64, |sum, n| sum.checked_add(n))
+                .context("総トークンが範囲外です")?;
+                Ok(calibration::Usage {
+                    timestamp: event.timestamp,
+                    model: event.model.clone(),
+                    tokens: Some(event.tokens.clone()),
+                    total,
+                    cost: pricing.cost(provider, event),
+                    method: Method::Log,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    let earliest = usages.iter().map(|e| e.timestamp).min();
+    let mut log_days = std::collections::BTreeSet::new();
+    for usage in usages
+        .iter()
+        .filter(|e| period.includes(e.timestamp) && e.total > 0)
+    {
+        let bucket = period.bucket(usage.timestamp, earliest.context("利用日時がありません")?)?;
+        let row = rows
+            .entry((bucket, usage.model.clone(), usage.method))
+            .or_default();
+        if let Some(tokens) = &usage.tokens {
+            add_tokens(&mut row.tokens, tokens)?;
+        }
+        row.total = row
+            .total
+            .checked_add(usage.total)
+            .context("総トークンの合計が範囲外です")?;
+        match usage.cost {
             Some(cost) => {
                 row.cost = row
                     .cost
@@ -221,6 +302,15 @@ fn run() -> Result<()> {
             }
             None => row.unpriced = true,
         }
+        if provider == Provider::Chatgpt && usage.method == Method::Log {
+            log_days.insert(usage.timestamp.date_naive());
+        }
+    }
+    if !log_days.is_empty() {
+        eprintln!(
+            "警告: 公式APIに日別値がない{}日分はログ実測のまま出力します",
+            log_days.len()
+        );
     }
     save(&output, original, provider, &period, &rows)?;
     if scan.malformed > 0 || scan.excluded > 0 {
@@ -231,8 +321,8 @@ fn run() -> Result<()> {
     }
     let unpriced: std::collections::BTreeSet<_> = rows
         .iter()
-        .filter(|(_, r)| r.unpriced)
-        .map(|((_, m), _)| m.as_str())
+        .filter(|((_, _, method), r)| r.unpriced && *method != Method::Unknown)
+        .map(|((_, m, _), _)| m.as_str())
         .collect();
     if !unpriced.is_empty() {
         eprintln!(
@@ -265,13 +355,14 @@ mod tests {
             start: Some("2026-09-01T00:00:00Z".parse().unwrap()),
             end: "2026-10-01T00:00:00Z".parse().unwrap(),
             grouping: period::Grouping::Total,
+            offset: chrono::FixedOffset::east_opt(9 * 3600).unwrap(),
         };
         let bucket = period
             .bucket(period.start.unwrap(), period.start.unwrap())
             .unwrap();
         let mut rows = BTreeMap::new();
         rows.insert(
-            (bucket.clone(), "model,\"quoted\"\nline".into()),
+            (bucket.clone(), "model,\"quoted\"\nline".into(), Method::Log),
             Row {
                 tokens: Tokens {
                     input: 123,
@@ -280,12 +371,13 @@ mod tests {
                     output: 9,
                     ..Tokens::default()
                 },
+                total: 666,
                 cost: 100_000_000_000_000,
                 unpriced: false,
             },
         );
         rows.insert(
-            (bucket, "unpriced".into()),
+            (bucket, "unpriced".into(), Method::Log),
             Row {
                 unpriced: true,
                 ..Row::default()

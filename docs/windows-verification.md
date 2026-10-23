@@ -1,5 +1,13 @@
 # Windows実機検証
 
+## 0.3.0の公式総量による比例補正検証
+
+2026-10-23（日本時間）、SSH経由でWindows 11 x64/MSVC実機の一時フォルダへソースをコピーし、`scripts/verify-windows.cmd stable-x86_64-pc-windows-msvc`を実行した。整形・Clippy・49件の単体テスト・24件のCLIテスト・リリースビルド・`aiUsage 0.3.0`の表示が成功し、終了コード0と`WINDOWS_VERIFICATION_PASSED`を確認した。
+
+日別の比例補正、整数への端数配分、公式総量だけの内訳不明行、API未収録日のログ実測、API失敗時の既存CSV保持、UTC境界、日・月・年・全期間での合計保存、13列CSVを検査した。Windows上のAPI通信テストはネイティブの模擬Codex実行ファイルを使用し、実アカウントへの接続・ログインは行っていない。macOSでは71件のテストと実際のログイン済みCodex APIを使った出力を確認し、10月12〜18日のCSV合計32,996,189,643トークンが7日それぞれの公式日別総量と一致した。
+
+Windows実行ファイルのSHA-256は`f51385a2bfe9b7f2ca4d498c6742448ec6826f3400afb4b5027a838c543dcadd`。生ログと検証用実行ファイルはローカルの`dist/validation/v0.3.0/windows-20261023/`、macOSの実API検証は`dist/validation/v0.3.0/runtime/`に保存し、Gitへ含めていない。
+
 ## 0.2.2の圧縮ログ対応検証
 
 2026-10-23（日本時間）、Windows 11 x64実機で`scripts/verify-windows.cmd`を実行し、整形・Clippy・33件の単体テスト・20件のCLIテスト・MSVCリリースビルド・バージョン表示が成功した。Codexの`.jsonl.zst`のみのCSVと通常ログのCSVが一致すること、通常/圧縮ログの重複・部分重複・親からのコピー履歴・独立した子会話の扱いを確認した。壊れた・切断された・末尾に異常データのある圧縮ファイルでは保存を中止し、既存CSVが不変であることも検証した。
