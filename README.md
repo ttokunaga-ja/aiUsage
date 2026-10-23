@@ -107,7 +107,9 @@ aiUsage <claude|chatgpt> [対象期間] [--day|--month|--year] [--from 開始] [
 | 指定 | 既定の保存ログ |
 | --- | --- |
 | `claude` | `~/.claude/projects/**/*.jsonl` |
-| `chatgpt` | `~/.codex/sessions/**/*.jsonl` と `~/.codex/archived_sessions/**/*.jsonl` |
+| `chatgpt` | `~/.codex/sessions/`と`~/.codex/archived_sessions/`内の`*.jsonl`・`*.jsonl.zst` |
+
+Codexが圧縮して保存した`.jsonl.zst`も、実行ファイル内でストリーム展開して読み取ります。外部の`zstd`コマンドや一時的な展開ファイルは不要です。同じ実行IDの通常ログ・圧縮ログが両方ある場合も、利用量記録を照合して重複加算を防ぎます。展開エラーや読み取り中の圧縮ファイルの変更を検出した場合は、CSVを保存せず中止します。元のログ・圧縮ファイルは変更しません。
 
 `CLAUDE_CONFIG_DIR`または`CODEX_HOME`を設定している場合はそのフォルダを使用します。別のログ保存先を使う場合も、この環境変数で切り替えます。元のログ・設定・DBは書き換えません。会話本文はCSVに含めません。
 

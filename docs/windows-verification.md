@@ -1,5 +1,11 @@
 # Windows実機検証
 
+## 0.2.2の圧縮ログ対応検証
+
+2026-10-23（日本時間）、Windows 11 x64実機で`scripts/verify-windows.cmd`を実行し、整形・Clippy・33件の単体テスト・20件のCLIテスト・MSVCリリースビルド・バージョン表示が成功した。Codexの`.jsonl.zst`のみのCSVと通常ログのCSVが一致すること、通常/圧縮ログの重複・部分重複・親からのコピー履歴・独立した子会話の扱いを確認した。壊れた・切断された・末尾に異常データのある圧縮ファイルでは保存を中止し、既存CSVが不変であることも検証した。
+
+macOS・Linuxでも整形・Clippy・51件のテストとリリースビルドが成功した。macOSは両CPU向けUniversalバイナリの署名と、外部zstdライブラリへの動的依存がないことを確認した。Intel Mac実機の起動は未検証。生ログはローカルの`dist/validation/v0.2.2/`に保存し、Gitへ含めていない。
+
 ## 0.2.1の価格表検証
 
 2026-10-10（日本時間）、Windows 11 x64実機で`scripts/verify-windows.cmd`を実行し、整形・Clippy・28件の単体テスト・18件のCLIテスト・MSVCリリースビルド・バージョン表示が成功した。Daybreak Blueのキャッシュ別・長文単価、Claude新モデル、Haiku 5.5の100,000／100,001トークン境界、両TTLの書き込みを含む入力長、日付付きモデルID、未知TTLの空欄を検査した。CLIテストでDaybreakとHaikuのCSV換算額と未登録モデル警告の解消も確認した。

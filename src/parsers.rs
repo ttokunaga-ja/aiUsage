@@ -1,6 +1,6 @@
 //! Read-only, streaming extraction. Only usage metadata is retained in memory.
 use crate::model::{Event, Provider, Scan, Tokens};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -18,6 +18,7 @@ const MARKERS: [&[u8]; 4] = [
 
 #[derive(Debug)]
 struct Snapshot {
+    source: usize,
     execution: String,
     metadata_origin: Option<String>,
     timestamp: DateTime<Utc>,
@@ -36,7 +37,9 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
         }
         for entry in WalkDir::new(root).follow_links(false) {
             let entry = entry.with_context(|| format!("traverse {}", root.display()))?;
-            if entry.file_type().is_file() && entry.path().extension().is_some_and(|x| x == "jsonl")
+            if entry.file_type().is_file()
+                && (entry.path().extension().is_some_and(|x| x == "jsonl")
+                    || (provider == Provider::Chatgpt && compressed_log(entry.path())))
             {
                 paths.insert(fs::canonicalize(entry.path())?);
             }
@@ -45,12 +48,21 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
     let mut result = Scan::default();
     let mut claude_calls = BTreeMap::<String, Event>::new();
     let mut snapshots = Vec::new();
-    for path in paths {
+    for (source, path) in paths.into_iter().enumerate() {
         let file = File::open(&path).with_context(|| format!("read {}", path.display()))?;
         let before = file.metadata()?;
-        // A scan-start byte boundary allows active append-only logs to remain
-        // readable without including requests written during this file's scan.
-        let mut reader = BufReader::new(file.take(before.len()));
+        // Bound the encoded input, not the decompressed stream. Plain logs may
+        // append during a scan; compressed archives must remain unchanged.
+        let compressed = provider == Provider::Chatgpt && compressed_log(&path);
+        let bounded = file.take(before.len());
+        let mut reader: Box<dyn BufRead> = if compressed {
+            Box::new(BufReader::new(
+                zstd::stream::read::Decoder::new(bounded)
+                    .with_context(|| format!("decode {}", path.display()))?,
+            ))
+        } else {
+            Box::new(BufReader::new(bounded))
+        };
         let mut raw = Vec::new();
         let mut line = 0;
         let mut model = "unknown".to_string();
@@ -138,6 +150,7 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
                                 continue;
                             };
                             snapshots.push(Snapshot {
+                                source,
                                 execution: if execution.is_empty() {
                                     path.to_string_lossy().into_owned()
                                 } else {
@@ -158,7 +171,7 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
             }
         }
         let after = fs::metadata(&path)?;
-        if !source_stable(&before, &after)? {
+        if !source_stable(&before, &after, compressed)? {
             result.unstable += 1;
         }
         result.files += 1;
@@ -186,7 +199,7 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
                 result.events.push(event);
             }
         }
-        Provider::Chatgpt => classify_snapshots(snapshots, &mut result),
+        Provider::Chatgpt => classify_snapshots(snapshots, &mut result)?,
     }
     result.events.sort_by(|a, b| {
         a.timestamp
@@ -197,13 +210,22 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
     Ok(result)
 }
 
-fn source_stable(before: &fs::Metadata, after: &fs::Metadata) -> Result<bool> {
+fn compressed_log(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+fn source_stable(before: &fs::Metadata, after: &fs::Metadata, compressed: bool) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if before.dev() != after.dev() || before.ino() != after.ino() {
             return Ok(false);
         }
+    }
+    if compressed {
+        return Ok(after.len() == before.len() && before.modified()? == after.modified()?);
     }
     Ok(after.len() >= before.len()
         && (after.len() > before.len() || before.modified()? == after.modified()?))
@@ -320,7 +342,11 @@ fn read_claude(
 
 /// Filenames, rather than copied session_meta IDs, identify fork executions.
 fn execution_id(path: &Path) -> String {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+        .unwrap_or(name);
     let Some(start) = stem.len().checked_sub(36) else {
         return String::new();
     };
@@ -361,13 +387,35 @@ fn valid(v: &[u64; 6]) -> bool {
         && v[4] <= v[3]
         && v[0].checked_add(v[3]) == Some(v[5])
 }
-fn classify_snapshots(mut snapshots: Vec<Snapshot>, scan: &mut Scan) {
+fn classify_snapshots(mut snapshots: Vec<Snapshot>, scan: &mut Scan) -> Result<()> {
     snapshots.sort_by(|a, b| {
         a.execution
             .cmp(&b.execution)
             .then(a.timestamp.cmp(&b.timestamp))
             .then(a.order.cmp(&b.order))
     });
+    // A repeated execution can be spread across plain and compressed copies.
+    // Merge exact observations, but never interpret conflicting copies at one
+    // timestamp as a counter reset or another independent request.
+    for group in snapshots.chunk_by(|a, b| a.execution == b.execution && a.timestamp == b.timestamp)
+    {
+        let first = &group[0];
+        let different_source = group.iter().any(|s| s.source != first.source);
+        if different_source
+            && group.iter().any(|s| {
+                s.total != first.total
+                    || s.last != first.last
+                    || s.model != first.model
+                    || s.provider != first.provider
+            })
+        {
+            bail!(
+                "conflicting usage in copies of execution {} at {}",
+                first.execution,
+                first.timestamp
+            );
+        }
+    }
     // Compare only against the explicitly named origin execution. Equal counters
     // in unrelated executions are independent usage, even at the same timestamp.
     let origin_index: HashSet<_> = snapshots
@@ -450,6 +498,7 @@ fn classify_snapshots(mut snapshots: Vec<Snapshot>, scan: &mut Scan) {
             context_input: v[0],
         });
     }
+    Ok(())
 }
 
 type SnapshotKey<'a> = (
@@ -498,6 +547,198 @@ mod tests {
     }
     fn context() -> Value {
         json!({"type":"turn_context","payload":{"model":"future-unknown-model"}})
+    }
+
+    fn compress(path: &Path) -> PathBuf {
+        let compressed = path.with_extension("jsonl.zst");
+        fs::write(
+            &compressed,
+            zstd::stream::encode_all(File::open(path).unwrap(), 1).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(path).unwrap();
+        compressed
+    }
+
+    #[test]
+    fn compressed_rollouts_merge_overlapping_subsets_without_double_counting() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("archive")).unwrap();
+        let name = "rollout-11111111-1111-1111-1111-111111111111.jsonl";
+        let rows = [
+            meta(),
+            context(),
+            count(
+                "2026-09-01T00:00:00Z",
+                usage(100, 20, 10),
+                usage(100, 20, 10),
+            ),
+            count(
+                "2026-09-01T00:00:01Z",
+                usage(150, 30, 20),
+                usage(50, 10, 10),
+            ),
+            count(
+                "2026-09-01T00:00:02Z",
+                usage(200, 40, 30),
+                usage(50, 10, 10),
+            ),
+        ];
+        let full = write(&dir, name, &rows);
+        let archived = dir.path().join("archive").join(name);
+        fs::copy(&full, &archived).unwrap();
+        compress(&archived);
+        let s = scan(Provider::Chatgpt, &[dir.path().into()]).unwrap();
+        assert_eq!(s.files, 2);
+        assert_eq!(s.events.len(), 3);
+        assert_eq!(s.duplicates, 3);
+        // Neither format has every event, but the union must retain all deltas.
+        write(&dir, name, &rows[..4]);
+        let tail = [
+            rows[0].clone(),
+            rows[1].clone(),
+            rows[3].clone(),
+            rows[4].clone(),
+        ];
+        fs::write(
+            &archived,
+            tail.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        compress(&archived);
+        let s = scan(Provider::Chatgpt, &[dir.path().into()]).unwrap();
+        assert_eq!(s.events.len(), 3);
+        assert_eq!(s.duplicates, 1);
+        assert_eq!(s.excluded, 0);
+        assert_eq!(s.events.iter().map(|e| e.tokens.input).sum::<u64>(), 160);
+    }
+
+    #[test]
+    fn compressed_child_prefix_is_deduplicated_only_against_its_origin() {
+        let dir = TempDir::new().unwrap();
+        let parent = "11111111-1111-1111-1111-111111111111";
+        let first = count(
+            "2026-09-01T00:00:00Z",
+            usage(100, 20, 10),
+            usage(100, 20, 10),
+        );
+        write(
+            &dir,
+            &format!("rollout-{parent}.jsonl"),
+            &[
+                json!({"type":"session_meta","payload":{"id":parent,"model_provider":"openai"}}),
+                context(),
+                first.clone(),
+            ],
+        );
+        let child = write(
+            &dir,
+            "rollout-22222222-2222-2222-2222-222222222222.jsonl",
+            &[
+                json!({"type":"session_meta","payload":{"id":parent,"model_provider":"openai"}}),
+                context(),
+                first.clone(),
+                count(
+                    "2026-09-01T00:00:01Z",
+                    usage(150, 30, 20),
+                    usage(50, 10, 10),
+                ),
+            ],
+        );
+        compress(&child);
+        let independent = write(
+            &dir,
+            "rollout-33333333-3333-3333-3333-333333333333.jsonl",
+            &[meta(), context(), first],
+        );
+        compress(&independent);
+        let s = scan(Provider::Chatgpt, &[dir.path().into()]).unwrap();
+        assert_eq!(s.events.len(), 3);
+        assert_eq!(s.duplicates, 1);
+        assert_eq!(s.events.iter().map(|e| e.tokens.input).sum::<u64>(), 200);
+    }
+
+    #[test]
+    fn compressed_stream_reads_all_frames_and_rejects_trailing_garbage() {
+        let dir = TempDir::new().unwrap();
+        let rows = [
+            meta(),
+            context(),
+            count(
+                "2026-09-01T00:00:00Z",
+                usage(100, 20, 10),
+                usage(100, 20, 10),
+            ),
+        ];
+        let path = write(
+            &dir,
+            "rollout-11111111-1111-1111-1111-111111111111.jsonl",
+            &rows,
+        );
+        let compressed = compress(&path);
+        let second = count(
+            "2026-09-01T00:00:01Z",
+            usage(150, 30, 20),
+            usage(50, 10, 10),
+        );
+        let frame = zstd::stream::encode_all(format!("{second}\n").as_bytes(), 1).unwrap();
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&compressed)
+            .unwrap()
+            .write_all(&frame)
+            .unwrap();
+        let s = scan(Provider::Chatgpt, &[dir.path().into()]).unwrap();
+        assert_eq!(s.events.len(), 2);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&compressed)
+            .unwrap()
+            .write_all(b"corrupt trailing bytes")
+            .unwrap();
+        assert!(scan(Provider::Chatgpt, &[dir.path().into()]).is_err());
+    }
+
+    #[test]
+    fn compressed_claude_logs_are_not_scanned() {
+        let dir = TempDir::new().unwrap();
+        let path = write(&dir, "source.jsonl", &[meta()]);
+        compress(&path);
+        assert_eq!(
+            scan(Provider::Claude, &[dir.path().into()]).unwrap().files,
+            0
+        );
+    }
+
+    #[test]
+    fn divergent_copies_of_same_execution_and_timestamp_fail_closed() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("archive")).unwrap();
+        let name = "rollout-11111111-1111-1111-1111-111111111111.jsonl";
+        write(
+            &dir,
+            name,
+            &[
+                meta(),
+                context(),
+                count(
+                    "2026-09-01T00:00:00Z",
+                    usage(100, 20, 10),
+                    usage(100, 20, 10),
+                ),
+            ],
+        );
+        let other = dir.path().join("archive").join(name);
+        let row = count(
+            "2026-09-01T00:00:00Z",
+            usage(200, 40, 20),
+            usage(200, 40, 20),
+        );
+        fs::write(&other, format!("{}\n{}\n{row}\n", meta(), context())).unwrap();
+        compress(&other);
+        let err = scan(Provider::Chatgpt, &[dir.path().into()]).unwrap_err();
+        assert!(err.to_string().contains("conflicting usage"));
     }
 
     #[test]
@@ -734,21 +975,23 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = write(&dir, "source.jsonl", &[meta()]);
         let before = fs::metadata(&path).unwrap();
+        assert!(source_stable(&before, &before, true).unwrap());
         fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap()
             .write_all(b"more\n")
             .unwrap();
-        assert!(source_stable(&before, &fs::metadata(&path).unwrap()).unwrap());
+        assert!(source_stable(&before, &fs::metadata(&path).unwrap(), false).unwrap());
+        assert!(!source_stable(&before, &fs::metadata(&path).unwrap(), true).unwrap());
         fs::write(&path, b"short").unwrap();
-        assert!(!source_stable(&before, &fs::metadata(&path).unwrap()).unwrap());
+        assert!(!source_stable(&before, &fs::metadata(&path).unwrap(), false).unwrap());
         #[cfg(unix)]
         {
             let replacement = dir.path().join("replacement");
             fs::write(&replacement, vec![b'x'; before.len() as usize]).unwrap();
             fs::rename(replacement, &path).unwrap();
-            assert!(!source_stable(&before, &fs::metadata(&path).unwrap()).unwrap());
+            assert!(!source_stable(&before, &fs::metadata(&path).unwrap(), false).unwrap());
         }
     }
 

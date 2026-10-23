@@ -405,6 +405,99 @@ fn chatgpt_alias_reads_codex_cache_and_anchors_before_period() {
     );
 }
 
+fn codex_compressed_fixture(compressed: bool) -> TempDir {
+    let config = tempfile::tempdir().unwrap();
+    fs::create_dir(config.path().join("sessions")).unwrap();
+    let usage = json!({"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110});
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":"11111111-1111-1111-1111-111111111111","model_provider":"openai"}}),
+        json!({"type":"turn_context","payload":{"model":"gpt-6.1-sol"}}),
+        json!({"type":"event_msg","timestamp":"2026-09-01T00:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}}),
+    ];
+    let bytes = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+    let path = config
+        .path()
+        .join("sessions/rollout-11111111-1111-1111-1111-111111111111.jsonl");
+    if compressed {
+        fs::write(
+            path.with_extension("jsonl.zst"),
+            zstd::stream::encode_all(bytes.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+    } else {
+        fs::write(path, bytes).unwrap();
+    }
+    config
+}
+
+fn invoke_codex(config: &TempDir, output: &TempDir, reply: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
+        .args(["chatgpt", "2026-09", "--month"])
+        .env("CODEX_HOME", config.path())
+        .current_dir(output.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(reply.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn compressed_codex_only_produces_identical_csv_to_plain_logs() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut csvs = Vec::new();
+    for compressed in [false, true] {
+        let config = codex_compressed_fixture(compressed);
+        let output = tempfile::tempdir().unwrap();
+        let result = invoke_codex(&config, &output, "");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        csvs.push(fs::read(output.path().join("usage.csv")).unwrap());
+    }
+    assert_eq!(csvs[0], csvs[1]);
+}
+
+#[test]
+fn corrupt_or_truncated_compressed_codex_preserves_existing_csv() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    for fault in ["truncated", "trailing", "invalid"] {
+        let config = codex_compressed_fixture(true);
+        let path = config
+            .path()
+            .join("sessions/rollout-11111111-1111-1111-1111-111111111111.jsonl.zst");
+        let mut bytes = fs::read(&path).unwrap();
+        match fault {
+            "truncated" => {
+                bytes.pop();
+            }
+            "trailing" => bytes.extend_from_slice(b"trailing corruption"),
+            "invalid" => bytes = b"invalid zstd stream".to_vec(),
+            _ => unreachable!(),
+        }
+        fs::write(&path, bytes).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        fs::write(output.path().join("usage.csv"), b"original csv\n").unwrap();
+        let result = invoke_codex(&config, &output, "y\n");
+        assert!(!result.status.success(), "unexpected success: {fault}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("jsonl.zst"));
+        assert_eq!(
+            fs::read(output.path().join("usage.csv")).unwrap(),
+            b"original csv\n"
+        );
+        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 1);
+    }
+}
+
 #[test]
 fn daybreak_csv_is_priced_without_unknown_model_warning() {
     let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
