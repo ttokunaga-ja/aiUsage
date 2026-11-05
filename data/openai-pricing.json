@@ -1,5 +1,5 @@
 {
-  "basis": "2026-10-10 current published Standard API rates; model token charges only; historical comparison, not invoice",
+  "basis": "2026-10-10 published Standard API rates; GPT-6.1 Terra verified 2026-11-05; model token charges only; historical comparison, not invoice",
   "currency": "USD",
   "per_tokens": 1000000,
   "long_input_threshold": 272000,
@@ -11,6 +11,10 @@
     "output"
   ],
   "models": {
+    "gpt-6.1-terra": {
+      "short": [1000000000, 50000000, 1250000000, 5000000000],
+      "long": [2000000000, 100000000, 2500000000, 7500000000]
+    },
     "gpt-6-astra": {
       "short": [
         10000000000,

@@ -145,6 +145,23 @@ mod tests {
         }
     }
     #[test]
+    fn terra_61_prices_short_and_long_context() {
+        let tokens = Tokens {
+            input: 1_000_000,
+            read: 1_000_000,
+            write: 1_000_000,
+            output: 1_000_000,
+            ..Tokens::default()
+        };
+        for (context, expected) in [(272000, "7.3"), (272001, "12.1")] {
+            let e = event("gpt-6.1-terra", tokens.clone(), context);
+            assert_eq!(
+                Pricing::new().cost(Provider::Chatgpt, &e).map(usd),
+                Some(expected.into())
+            );
+        }
+    }
+    #[test]
     fn daybreak_alias_uses_published_short_and_long_rates() {
         let tokens = Tokens {
             input: 1_000_000,
