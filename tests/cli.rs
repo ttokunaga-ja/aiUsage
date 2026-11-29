@@ -11,6 +11,94 @@ use tempfile::TempDir;
 // before CLOEXEC closes it, causing ETXTBSY. Serialize these copy/spawn tests.
 static PROCESS_TESTS: Mutex<()> = Mutex::new(());
 
+#[test]
+fn empty_period_explains_log_scope_instead_of_claiming_zero_usage() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let config = fixture();
+    let output = tempfile::tempdir().unwrap();
+    let result = invoke(&config, &output, &["2026-07", "--month"], "");
+    assert!(result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("実際の利用がゼロとは限りません"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("読取先:"), "{stderr}");
+    assert!(stderr.contains("2025-12-31T23:59:59+09:00"), "{stderr}");
+    assert!(stderr.contains("--log-root DIR"), "{stderr}");
+    assert_eq!(
+        csv::Reader::from_path(output.path().join("usage.csv"))
+            .unwrap()
+            .records()
+            .count(),
+        0
+    );
+
+    fs::write(config.path().join("projects/events.jsonl"), "").unwrap();
+    let empty_output = tempfile::tempdir().unwrap();
+    let result = invoke(&config, &empty_output, &["--month"], "");
+    assert!(result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("保存ログ全体に、利用量を確定できる記録がありません"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn codex_additional_roots_deduplicate_and_warn_about_missing_indexed_logs() {
+    let _guard = PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let primary = tempfile::tempdir().unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let id = "11111111-1111-1111-1111-111111111111";
+    let missing = "22222222-2222-2222-2222-222222222222";
+    let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110});
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":id,"model":"unknown","model_provider":"openai"}}),
+        json!({"timestamp":"2026-09-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}}),
+    ].iter().map(|row| format!("{row}\n")).collect::<String>();
+    for base in [primary.path(), extra.path()] {
+        fs::create_dir(base.join("sessions")).unwrap();
+        fs::write(
+            base.join("sessions").join(format!("rollout-{id}.jsonl")),
+            &rows,
+        )
+        .unwrap();
+        fs::write(
+            base.join("session_index.jsonl"),
+            format!("{{\"id\":\"{id}\"}}\n{{\"id\":\"{missing}\"}}\n"),
+        )
+        .unwrap();
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
+        .args(["chatgpt", "--month", "--log-root"])
+        .arg(extra.path())
+        .env("CODEX_HOME", primary.path())
+        .current_dir(output.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("セッション索引2件のうち1件"), "{stderr}");
+    assert!(stderr.contains("重複除外1件"), "{stderr}");
+    assert_eq!(input(output.path()), 80);
+
+    let result = Command::new(env!("CARGO_BIN_EXE_aiUsage"))
+        .args(["chatgpt", "--log-root"])
+        .arg(extra.path().join("missing"))
+        .env("CODEX_HOME", primary.path())
+        .current_dir(tempfile::tempdir().unwrap().path())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("追加のログ保存先が見つかりません"));
+}
+
 fn fixture() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("projects")).unwrap();

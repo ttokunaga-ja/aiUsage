@@ -28,6 +28,9 @@ pub enum Command {
 #[derive(Debug, clap::Args)]
 #[command(group(ArgGroup::new("grouping").args(["day", "month", "year"]).multiple(false)))]
 pub struct Args {
+    /// 追加の設定フォルダ（CODEX_HOME / CLAUDE_CONFIG_DIR相当）。複数指定可
+    #[arg(long, value_name = "DIR")]
+    pub log_root: Vec<std::path::PathBuf>,
     /// 対象期間 (YYYY / YYYY-MM / YYYY-MM-DD)
     #[arg(conflicts_with_all = ["from", "to"])]
     pub range: Option<String>,

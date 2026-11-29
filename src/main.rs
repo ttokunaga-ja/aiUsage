@@ -178,7 +178,19 @@ fn run() -> Result<()> {
         }
     };
     let period = Period::from_args(&args, Utc::now())?;
-    let paths = roots(provider)?;
+    let mut paths = roots(provider)?;
+    for base in &args.log_root {
+        if !base.is_dir() {
+            bail!("追加のログ保存先が見つかりません: {}", base.display());
+        }
+        match provider {
+            Provider::Claude => paths.push(base.join("projects")),
+            Provider::Chatgpt => {
+                paths.push(base.join("sessions"));
+                paths.push(base.join("archived_sessions"));
+            }
+        }
+    }
     let output = env::current_dir()?.join(OUTPUT);
     let original = confirm(&output)?;
     if !paths.iter().any(|p| p.exists()) {
@@ -193,6 +205,18 @@ fn run() -> Result<()> {
     }
     eprintln!("保存ログを読み取っています…");
     let scan = parsers::scan(provider, &paths)?;
+    eprintln!(
+        "読取ファイル{}件、確定した利用記録{}件、重複除外{}件",
+        scan.files,
+        scan.events.len(),
+        scan.duplicates
+    );
+    if scan.missing_sessions > 0 {
+        eprintln!(
+            "警告: セッション索引{}件のうち{}件のJSONLが見つかりません。CSVは残存ログのみの集計で、アカウント全履歴ではありません。別の保存先がある場合は--log-rootで追加してください",
+            scan.indexed_sessions, scan.missing_sessions
+        );
+    }
     if scan.unstable > 0 {
         bail!(
             "読み取り中に{}件のログが変更されました。ログの更新が止まってから再実行してください",
@@ -241,7 +265,32 @@ fn run() -> Result<()> {
         );
     }
     if rows.is_empty() {
-        eprintln!("指定期間の利用記録はありません。CSVはヘッダーのみです");
+        eprintln!(
+            "読み取った保存ログでは、指定期間の利用量を確認できませんでした。実際の利用がゼロとは限りません。CSVはヘッダーのみです"
+        );
+        eprintln!(
+            "読取先: {}",
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if let (Some(first), Some(last)) = (
+            scan.events.iter().map(|event| event.timestamp).min(),
+            scan.events.iter().map(|event| event.timestamp).max(),
+        ) {
+            eprintln!(
+                "保存ログで利用量を確定できた記録の日時範囲: {} ～ {}（この範囲内にも欠落があり得ます）",
+                period::csv_datetime(first),
+                period::csv_datetime(last)
+            );
+        } else {
+            eprintln!("読み取った保存ログ全体に、利用量を確定できる記録がありません");
+        }
+        eprintln!(
+            "期間・サービス・保存先を確認してください。別の設定フォルダを追加する場合は--log-root DIRを指定します"
+        );
     }
     println!("{}", output.display());
     Ok(())

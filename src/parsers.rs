@@ -43,6 +43,35 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
         }
     }
     let mut result = Scan::default();
+    if provider == Provider::Chatgpt {
+        let mut indexed = BTreeSet::new();
+        let indexes: BTreeSet<_> = roots
+            .iter()
+            .filter_map(|root| root.parent())
+            .map(|base| base.join("session_index.jsonl"))
+            .collect();
+        for index in indexes {
+            match File::open(&index) {
+                Ok(file) => {
+                    for line in BufReader::new(file).lines() {
+                        let line = line.with_context(|| format!("read {}", index.display()))?;
+                        if let Ok(row) = serde_json::from_str::<Value>(&line)
+                            && let Some(id) = row["id"].as_str().filter(|id| !id.is_empty())
+                        {
+                            indexed.insert(id.to_string());
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", index.display()));
+                }
+            }
+        }
+        let available: BTreeSet<_> = paths.iter().map(|path| execution_id(path)).collect();
+        result.indexed_sessions = indexed.len();
+        result.missing_sessions = indexed.difference(&available).count();
+    }
     let mut claude_calls = BTreeMap::<String, Event>::new();
     let mut snapshots = Vec::new();
     for path in paths {

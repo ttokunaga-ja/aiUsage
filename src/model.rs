@@ -36,4 +36,6 @@ pub struct Scan {
     pub excluded: usize,
     pub duplicates: usize,
     pub unstable: usize,
+    pub indexed_sessions: usize,
+    pub missing_sessions: usize,
 }
