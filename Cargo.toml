@@ -14,14 +14,14 @@ anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
-dirs = "6"
+dirs = "7"
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-walkdir = "2"
+sha2 = "0.11"
+walkdir = "3.1"
 tempfile = "3"
-zstd = "0.13"
+zstd = "0.14"
 
 [profile.release]
 strip = true
