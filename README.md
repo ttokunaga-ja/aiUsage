@@ -1,16 +1,17 @@
 # aiUsage
 
-Claude Codeの保存ログと、Codexの公式API・保存ログから、モデル別の利用量とAPI参考換算を`usage.csv`に出力するRust製CLIです。Codexは公式APIの日別総量にログの内訳を比例補正します。実行ファイルには単価表を同梱し、実行時にPython・Rust・APIキーは不要です。
+Claude Code・Google Antigravity CLI（AGY）の保存ログと、Codexの公式API・保存ログから、モデル別の利用量とAPI参考換算を`usage.csv`に出力するRust製CLIです。Codexは公式APIの日別総量にログの内訳を比例補正します。実行ファイルには単価表を同梱し、実行時にPython・Rust・APIキーは不要です。
 
 ## 必要なもの
 
 - macOS（Apple Silicon / Intel）またはWindows x64
+- AGY集計：Antigravity CLIの会話SQLite DB（ソース版）
 - Claude集計：Claude Codeの保存ログ
 - ChatGPT集計：PATH上の対応するCodex CLIと、Codexサービスへ接続できるログイン・インターネット接続（APIキーだけの認証には非対応）。Windowsはネイティブの`codex.exe`が必要です
 - Codexの保存ログ（モデル別・入出力の推計用。なくても公式総量は「内訳不明」で出力）
 - インストール・更新時のインターネット接続
 
-配布版を使う場合はRust・Python・APIキーは不要です。管理者権限も必要ありません。Claudeの集計はローカルで行います。ChatGPTの集計はログイン済みCodexの公式APIから日別総量を取得します。AI Usageは保存ログ・会話本文をAPIへ送信しません。Linuxでは[ソースからビルド](#ビルド検証)して使えます。
+配布版を使う場合はRust・Python・APIキーは不要です。管理者権限も必要ありません。ClaudeとAGYの集計はローカルで行います。ChatGPTの集計はログイン済みCodexの公式APIから日別総量を取得します。AI Usageは保存ログ・会話本文をAPIへ送信しません。Linuxでは[ソースからビルド](#ビルド検証)して使えます。
 
 ## はじめかた
 
@@ -48,14 +49,14 @@ aiUsage --help
 aiUsage claude 2026-09 --month
 ```
 
-Claudeの集計に追加設定は不要です。ChatGPTは、事前に使用するCodex CLIへ対象アカウントでログインしてください。AI Usageが新しいログインやAPIキー作成を行うことはありません。集計結果の`usage.csv`は**コマンドを実行したフォルダ**に保存されます。CSVを保存したいフォルダへ移動してから実行してください。
+ClaudeとAGYの集計に追加設定は不要です。ChatGPTは、事前に使用するCodex CLIへ対象アカウントでログインしてください。AI Usageが新しいログインやAPIキー作成を行うことはありません。集計結果の`usage.csv`は**コマンドを実行したフォルダ**に保存されます。CSVを保存したいフォルダへ移動してから実行してください。
 
 ## 使い方
 
 対象期間と集計単位を別々に指定します。期間は位置引数または`--from`・`--to`、集計単位は`--day`・`--month`・`--year`です。
 
 ```text
-aiUsage <claude|chatgpt> [対象期間] [--day|--month|--year] [--from 開始] [--to 終了]
+aiUsage <claude|chatgpt|agy> [対象期間] [--day|--month|--year] [--from 開始] [--to 終了]
 ```
 
 | コマンド | 対象期間 | 出力単位 |
@@ -89,7 +90,7 @@ aiUsage <claude|chatgpt> [対象期間] [--day|--month|--year] [--from 開始] [
 
 | 列 | 内容 |
 | --- | --- |
-| サービス | `claude`または`chatgpt` |
+| サービス | `claude`・`chatgpt`・`agy` |
 | 集計単位 | `day`・`month`・`year`・`total` |
 | 期間 | 日別`YYYY-MM-DD`、月別`YYYY-MM`、年別`YYYY`、分割なし`total` |
 | 集計開始 | その行の対象範囲の開始日時（含む） |
@@ -123,6 +124,7 @@ APIが返す日別履歴の範囲・更新時刻はサービスに依存しま�
 
 | 指定 | 既定の保存ログ |
 | --- | --- |
+| `agy` | `~/.gemini/antigravity-cli/conversations/*.db` |
 | `claude` | `~/.claude/projects/**/*.jsonl` |
 | `chatgpt` | `~/.codex/sessions/`と`~/.codex/archived_sessions/`内の`*.jsonl`・`*.jsonl.zst` |
 
@@ -130,15 +132,23 @@ Codexが圧縮して保存した`.jsonl.zst`も、実行ファイル内でスト
 
 `CLAUDE_CONFIG_DIR`または`CODEX_HOME`を設定している場合はそのフォルダを使用します。別のログ保存先を使う場合も、この環境変数で切り替えます。元のログ・設定・DBは書き換えません。会話本文はCSVに含めません。
 
+### Antigravity CLI
+
+ソース版で `aiUsage agy 2026-12 --month` を実行すると、日本時間で集計します。別の保存先には `AGY_HOME` で `conversations` の親を指定します。エディタ版の履歴とアカウントの残り利用枠は対象外です。
+
+SQLiteを読み取り専用で開き、[agy-proto](https://docs.rs/agy-proto/0.2.5/agy_proto/usage/)でステップの利用量と生成記録のモデル名を照合します。応答IDの重複を除き、出力に含まれる推論トークンは再加算しません。モデル名を解決できない場合もトークン数を残します。Claudeの対応モデルには同梱単価を使い、単価や書込の有効期間が不明なら換算額を空欄にします。
+
+AGYの `gemini-3.8-flash` は[Gemini APIのStandard料金](https://aistudio.google.com/docs/pricing#gemini-3.8-flash)のうちトークン分のみを、2027年1月1日（UTC）を境に切り替えます。別のモデル名に同一単価を推定適用しません。
+
 ## 集計と単価
 
 Claudeは応答usageをリクエストID・メッセージID・モデルで重複排除し、ストリーミングの同一応答更新をまとめます。5分/1時間のキャッシュ書き込みをそれぞれの単価で換算します。
 
 Codexは実行ID単位の累積カウンター差分を、直近リクエストusageと突合して集計します。期間の開始前の記録も読み、差分の起点として使います。同一実行のコピー・同一累積値の反復は加算しません。フォークの元実行IDと親の記録が残り、時刻・モデル・provider・カウンターが一致するコピー記録も除外します。別実行の親子やサブエージェントの独立した利用は加算します。入力からキャッシュを引いた値が通常入力です。推論トークンは出力に含まれているため再加算しません。
 
-DBの会話累積値とスクリーンショットは使用しません。消えたログの復元は行いません。曖昧な累積値・不正な記録は除外して端末に件数を表示します。各ファイルは読み取り開始時のサイズまで取得し、その後の追記は次回に含めます。読み取り中の切り詰め・置き換え・同サイズの書き換えを検知した場合は保存を中止します。
+DBの会話累積値とスクリーンショットは使用しません。消えたログの復元は行いません。曖昧な累積値・不正な記録は除外して端末に件数を表示します。JSONLの各ファイルは読み取り開始時のサイズまで取得し、その後の追記は次回に含めます。読み取り中の切り詰め・置き換え・同サイズの書き換えを検知した場合は保存を中止します。
 
-2026-10-10確認のStandard API単価（GPT-6.1 Terraは2026-11-05確認）を全期間に適用します。過去の請求額・サブスク料金ではなく、トークン部分の参考換算です。モデル不明、単価未収録、必要なキャッシュTTLが欠けている場合は、トークン数は出力し、そのモデルのAPI参考換算USDを空欄にして端末に警告します。一部だけの換算額をモデル全体の金額として出しません。
+OpenAIとClaudeは2026-10-10確認のStandard API単価（GPT-6.1 Terraは2026-11-05確認）を全期間に適用します。過去の請求額・サブスク料金ではなく、トークン部分の参考換算です。モデル不明、単価未収録、必要なキャッシュTTLが欠けている場合は、トークン数は出力し、そのモデルのAPI参考換算USDを空欄にして端末に警告します。一部だけの換算額をモデル全体の金額として出しません。
 
 Daybreak Blueの`gpt-daybreak-blue-latest`は、[公式モデル資料](https://developers.openai.com/api/docs/models/gpt-daybreak-blue-latest)で確認した参照先のAPI単価を使います。現在はGPT-5.6 SolのStandard単価です。エイリアスの参照先は変わり得るため、同梱価格表の確認日を基準とします。
 

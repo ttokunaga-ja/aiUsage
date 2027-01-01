@@ -30,6 +30,9 @@ struct Snapshot {
 }
 
 pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
+    if provider == Provider::Agy {
+        return crate::agy::scan(&roots[0]);
+    }
     let mut paths = BTreeSet::new();
     for root in roots {
         if !root.exists() {
@@ -99,6 +102,7 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
                 }
             };
             match provider {
+                Provider::Agy => unreachable!(),
                 Provider::Claude => read_claude(&row, &path, line, &mut claude_calls, &mut result),
                 Provider::Chatgpt => {
                     let payload = &row["payload"];
@@ -199,6 +203,7 @@ pub fn scan(provider: Provider, roots: &[PathBuf]) -> Result<Scan> {
                 result.events.push(event);
             }
         }
+        Provider::Agy => unreachable!(),
         Provider::Chatgpt => classify_snapshots(snapshots, &mut result)?,
     }
     result.events.sort_by(|a, b| {

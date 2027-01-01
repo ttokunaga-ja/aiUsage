@@ -1,3 +1,4 @@
+mod agy;
 mod calibration;
 mod model;
 mod official;
@@ -57,6 +58,9 @@ fn roots(provider: Provider) -> Result<Vec<PathBuf>> {
         }
     };
     Ok(match provider {
+        Provider::Agy => {
+            vec![env_path("AGY_HOME", home.join(".gemini/antigravity-cli"))?.join("conversations")]
+        }
         Provider::Claude => {
             vec![env_path("CLAUDE_CONFIG_DIR", home.join(".claude"))?.join("projects")]
         }
@@ -134,6 +138,7 @@ fn save(
         for ((bucket, model, method), row) in rows {
             writer.write_record([
                 match provider {
+                    Provider::Agy => "agy",
                     Provider::Claude => "claude",
                     Provider::Chatgpt => "chatgpt",
                 }
@@ -191,6 +196,7 @@ fn save(
 
 fn run() -> Result<()> {
     let (provider, args) = match Cli::parse().command {
+        UsageCommand::Agy(args) => (Provider::Agy, args),
         UsageCommand::Claude(args) => (Provider::Claude, args),
         UsageCommand::Chatgpt(args) => (Provider::Chatgpt, args),
         UsageCommand::Update => return update::run(),

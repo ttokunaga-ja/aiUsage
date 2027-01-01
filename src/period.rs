@@ -7,7 +7,7 @@ use clap::{ArgGroup, Parser, Subcommand};
 #[command(
     name = "aiUsage",
     version,
-    about = "Claude Code / Codexの利用量を期間別・モデル別CSVへ出力"
+    about = "Claude Code / Codex / Antigravity CLIの利用量を期間別・モデル別CSVへ出力"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -18,6 +18,8 @@ pub struct Cli {
 pub enum Command {
     /// Claude Codeの保存ログを集計
     Claude(Args),
+    /// Google Antigravity CLIの保存ログを集計
+    Agy(Args),
     /// Codexの公式総量にログのモデル別内訳を比例補正
     Chatgpt(Args),
     /// 最新の公開リリースへ実行ファイルを自動更新
@@ -128,7 +130,7 @@ fn bounds(value: &str) -> Result<(NaiveDate, NaiveDate)> {
 impl Period {
     pub fn from_args(args: &Args, now: DateTime<Utc>, provider: Provider) -> Result<Self> {
         let offset = match provider {
-            Provider::Claude => jst(),
+            Provider::Claude | Provider::Agy => jst(),
             Provider::Chatgpt => FixedOffset::east_opt(0).unwrap(),
         };
         let (start, end) = if let Some(range) = &args.range {

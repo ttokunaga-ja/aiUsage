@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
+    Agy,
     Claude,
     Chatgpt,
 }

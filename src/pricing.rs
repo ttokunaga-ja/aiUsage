@@ -41,8 +41,34 @@ impl Pricing {
     pub fn cost(&self, provider: Provider, event: &Event) -> Option<u128> {
         let t = &event.tokens;
         match provider {
-            Provider::Claude => {
-                let model = strip_date(&event.model);
+            Provider::Agy if event.model == "gemini-3.8-flash" => {
+                use chrono::Datelike;
+                if t.write != 0 {
+                    return None;
+                }
+                let rates = if event.timestamp.year() < 2027 {
+                    [750_000_000u128, 75_000_000, 3_750_000_000]
+                } else {
+                    [1_500_000_000, 150_000_000, 7_500_000_000]
+                };
+                Some(
+                    [t.input, t.read, t.output]
+                        .into_iter()
+                        .zip(rates)
+                        .map(|(count, rate)| u128::from(count) * rate)
+                        .sum(),
+                )
+            }
+            Provider::Claude | Provider::Agy => {
+                let model = if provider == Provider::Agy {
+                    match event.model.rsplit_once('-') {
+                        Some((name, "low" | "medium" | "high" | "xhigh" | "max")) => name,
+                        _ => &event.model,
+                    }
+                } else {
+                    &event.model
+                };
+                let model = strip_date(model);
                 let base = self.claude.models.get(model)?;
                 let r = match self.claude.long_context_models.get(model) {
                     Some(long) if event.context_input > long.input_threshold => &long.rates,
@@ -143,6 +169,35 @@ mod tests {
             us_geo: false,
             context_input,
         }
+    }
+    #[test]
+    fn agy_gemini_rate_boundary_and_unknown_models() {
+        let prices = Pricing::new();
+        let mut e = event(
+            "gemini-3.8-flash",
+            Tokens {
+                input: 1_000_000,
+                read: 1_000_000,
+                output: 1_000_000,
+                ..Default::default()
+            },
+            2_000_000,
+        );
+        for (at, expected) in [
+            ("2026-12-31T23:59:59Z", "4.575"),
+            ("2027-01-01T00:00:00Z", "9.15"),
+        ] {
+            e.timestamp = at.parse().unwrap();
+            assert_eq!(
+                prices.cost(Provider::Agy, &e).map(usd).as_deref(),
+                Some(expected)
+            );
+        }
+        e.tokens.write = 1;
+        assert_eq!(prices.cost(Provider::Agy, &e), None);
+        e.tokens.write = 0;
+        e.model = "unknown".into();
+        assert_eq!(prices.cost(Provider::Agy, &e), None);
     }
     #[test]
     fn terra_61_prices_short_and_long_context() {
